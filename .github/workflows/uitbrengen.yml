@@ -34,6 +34,9 @@ defaults:
 env:
   BRON: Sertley/blacknode
   VERSIE: ${{ inputs.versie }}
+  PROEF: ${{ inputs.proef }}
+  # Een proefronde heeft een eigen naam en komt dus nooit aan een uitgebrachte versie.
+  TAG: ${{ inputs.proef && format('proef-{0}', inputs.versie) || format('v{0}', inputs.versie) }}
 
 jobs:
   bouwen:
@@ -55,6 +58,8 @@ jobs:
           [[ "$VERSIE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Vul een versie in zoals 5.3.0."; exit 1; }
           nu=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
           nu=${nu#v}
+          # Een proefronde mag ook met de versie die al online staat.
+          if [ "$PROEF" = true ] && [ "$VERSIE" = "$nu" ]; then exit 0; fi
           if [ "$VERSIE" = "$nu" ] || [ "$(printf '%s\n' "$VERSIE" "$nu" | sort -V | tail -n 1)" != "$VERSIE" ]; then
             echo "::error::Versie $nu staat al online. $VERSIE is niet nieuwer."; exit 1
           fi
@@ -113,15 +118,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           # Een concept van een eerdere, afgekeurde ronde. Een uitgebrachte versie blijft altijd staan.
-          for id in $(gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.draft) | select(.tag_name == "v" + env.VERSIE) | .id'); do
+          for id in $(gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.draft) | select(.tag_name == env.TAG) | .id'); do
             gh api -X DELETE "repos/$GH_REPO/releases/$id"
           done
-          gh release create "v$VERSIE" --draft --target main --title "BlackNode $VERSIE" --notes-file klaar/notities.md \
+          gh release create "$TAG" --draft --target main --title "BlackNode $VERSIE" --notes-file klaar/notities.md \
             klaar/pakket.zip klaar/installeer.php klaar/notities.md > /dev/null
 
       - name: Samenvatting voor de goedkeuring
-        env:
-          PROEF: ${{ inputs.proef }}
         run: |
           {
             if [ "$PROEF" = true ]; then echo "# Proefronde van BlackNode $VERSIE"; echo; echo "Er wordt niets uitgebracht."
@@ -152,7 +155,7 @@ jobs:
           SHA256: ${{ needs.bouwen.outputs.sha256 }}
         run: |
           mkdir klaar
-          gh release download "v$VERSIE" --dir klaar
+          gh release download "$TAG" --dir klaar
           som=$(cd klaar && sha256sum installeer.php notities.md pakket.zip | sha256sum | cut -d ' ' -f 1)
           [ "$som" = "$SHA256" ] || { echo "::error::Het klaargezette pakket is veranderd na het bouwen. Er is niets ondertekend."; exit 1; }
 
@@ -167,7 +170,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete "v$VERSIE" --yes
+          gh release delete "$TAG" --yes
           echo "De proefronde is gelukt: de sleutel klopt en het pakket is goed. Er is niets uitgebracht." | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Uitbrengen
@@ -175,9 +178,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "v$VERSIE" "klaar/blacknode-$VERSIE.zip" klaar/latest.json klaar/latest.json.sig
-          gh release delete-asset "v$VERSIE" pakket.zip --yes
-          gh release delete-asset "v$VERSIE" notities.md --yes
+          gh release upload "$TAG" "klaar/blacknode-$VERSIE.zip" klaar/latest.json klaar/latest.json.sig
+          gh release delete-asset "$TAG" pakket.zip --yes
+          gh release delete-asset "$TAG" notities.md --yes
           # Pas hier wordt het openbaar, met alle bestanden er al bij.
-          gh release edit "v$VERSIE" --draft=false --latest
+          gh release edit "$TAG" --draft=false --latest
           echo "BlackNode $VERSIE staat online: https://github.com/$GH_REPO/releases/tag/v$VERSIE" | tee -a "$GITHUB_STEP_SUMMARY"

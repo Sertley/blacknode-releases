@@ -1,0 +1,183 @@
+# Brengt een versie van BlackNode uit, zonder de pc waarop de release-sleutel staat.
+# Uitleg en eenmalig instellen: docs/updates-en-installeren.md in de privé-repository.
+#
+#  bouwen      bouwt het pakket uit de privé-repository. Kan niet bij de release-sleutel. Zet het klaar als concept
+#              (concepten zijn niet openbaar) en laat zien wat er uitgebracht gaat worden.
+#  uitbrengen  wacht op goedkeuring (omgeving "uitbrengen"). Pas daarna is de sleutel beschikbaar. Voert geen code
+#              uit het pakket uit: alleen gereedschap/onderteken.php uit deze repository.
+#
+# De logboeken van deze repository zijn openbaar: nooit iets geheims of broncode laten zien.
+name: Uitbrengen
+
+on:
+  workflow_dispatch:
+    inputs:
+      versie:
+        description: Versienummer, bijvoorbeeld 5.3.0
+        required: true
+        type: string
+      proef:
+        description: Proefronde (wel ondertekenen, niets uitbrengen)
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: uitbrengen
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BRON: Sertley/blacknode
+  VERSIE: ${{ inputs.versie }}
+
+jobs:
+  bouwen:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: bouwen
+    permissions:
+      contents: write # alleen voor het concept
+      actions: read # om te zien of de goedkeuring aanstaat
+    outputs:
+      sha256: ${{ steps.pakket.outputs.sha256 }}
+    steps:
+      - name: Versienummer controleren
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          [[ "$VERSIE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Vul een versie in zoals 5.3.0."; exit 1; }
+          nu=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          nu=${nu#v}
+          if [ "$VERSIE" = "$nu" ] || [ "$(printf '%s\n' "$VERSIE" "$nu" | sort -V | tail -n 1)" != "$VERSIE" ]; then
+            echo "::error::Versie $nu staat al online. $VERSIE is niet nieuwer."; exit 1
+          fi
+
+      # GitHub maakt een ontbrekende omgeving vanzelf aan, maar dan zonder goedkeuring. Dan gaan we niet verder.
+      - name: Staat de goedkeuring aan?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          goed=$(gh api "repos/$GH_REPO/environments/uitbrengen" --jq '(any(.protection_rules[]; .type == "required_reviewers")) and (.can_admins_bypass != true) and (.deployment_branch_policy != null)' || echo false)
+          [ "$goed" = true ] || { echo "::error::De omgeving 'uitbrengen' is niet goed beveiligd: zet Required reviewers aan, 'Allow administrators to bypass' uit, en sta alleen main toe."; exit 1; }
+
+      # Vastgezet op een exacte versie: een gewijzigde tag kan hier dan niets veranderen.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: releases
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.BRON }}
+          ref: main
+          token: ${{ secrets.BLACKNODE_LEESTOKEN }}
+          path: bron
+          persist-credentials: false
+
+      - name: Zijn de tests van deze code groen?
+        env:
+          GH_TOKEN: ${{ secrets.BLACKNODE_LEESTOKEN }}
+        run: |
+          commit=$(git -C bron rev-parse HEAD)
+          groen=$(gh api "repos/$BRON/actions/workflows/tests.yml/runs?head_sha=$commit&event=push&status=success" --jq .total_count)
+          [ "$groen" -gt 0 ] || { echo "::error::De tests van $commit zijn (nog) niet groen. Wacht tot ze klaar zijn en start opnieuw."; exit 1; }
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+
+      - name: Gereedschap testen
+        run: php releases/gereedschap/test.php
+
+      - name: Pakket bouwen (nog zonder handtekening)
+        id: pakket
+        run: |
+          php bron/blacknode/dev/package.php > /tmp/bouw.txt 2>&1 || { echo "::error::Het pakket kon niet worden gebouwd."; exit 1; }
+          mkdir klaar
+          [ -f "bron/dist/blacknode-$VERSIE.zip" ] || { echo "::error::De code op main heeft een ander versienummer dan $VERSIE."; exit 1; }
+          cp "bron/dist/blacknode-$VERSIE.zip" klaar/pakket.zip
+          cp bron/blacknode/dev/installeer.php klaar/installeer.php
+          php releases/gereedschap/notities.php "$VERSIE" bron/CHANGELOG.md > klaar/notities.md
+          # Eén vingerafdruk over alle drie: na de goedkeuring kan er niets meer verwisseld worden.
+          (cd klaar && sha256sum installeer.php notities.md pakket.zip) > /tmp/sommen.txt
+          echo "sha256=$(sha256sum /tmp/sommen.txt | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Klaarzetten als concept
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Een concept van een eerdere, afgekeurde ronde. Een uitgebrachte versie blijft altijd staan.
+          for id in $(gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.draft) | select(.tag_name == "v" + env.VERSIE) | .id'); do
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done
+          gh release create "v$VERSIE" --draft --target main --title "BlackNode $VERSIE" --notes-file klaar/notities.md \
+            klaar/pakket.zip klaar/installeer.php klaar/notities.md > /dev/null
+
+      - name: Samenvatting voor de goedkeuring
+        env:
+          PROEF: ${{ inputs.proef }}
+        run: |
+          {
+            if [ "$PROEF" = true ]; then echo "# Proefronde van BlackNode $VERSIE"; echo; echo "Er wordt niets uitgebracht."
+            else echo "# BlackNode $VERSIE uitbrengen"; echo; echo "**Na je goedkeuring kunnen al je sites deze versie installeren.** Een patch installeren ze vanzelf."; fi
+            echo; echo "Gebouwd uit [deze code](https://github.com/$BRON/commit/$COMMIT), met groene tests."
+            echo; echo "Keur alleen goed als je deze ronde zelf hebt gestart of verwacht."
+            echo; echo "## Wat er nieuw is"; echo; cat klaar/notities.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  uitbrengen:
+    needs: bouwen
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: uitbrengen
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: releases
+          persist-credentials: false
+
+      - name: Klaargezet pakket ophalen en controleren
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA256: ${{ needs.bouwen.outputs.sha256 }}
+        run: |
+          mkdir klaar
+          gh release download "v$VERSIE" --dir klaar
+          som=$(cd klaar && sha256sum installeer.php notities.md pakket.zip | sha256sum | cut -d ' ' -f 1)
+          [ "$som" = "$SHA256" ] || { echo "::error::Het klaargezette pakket is veranderd na het bouwen. Er is niets ondertekend."; exit 1; }
+
+      # De enige stap die de sleutel krijgt.
+      - name: Ondertekenen
+        env:
+          RELEASE_SLEUTEL: ${{ secrets.RELEASE_SLEUTEL }}
+        run: php releases/gereedschap/onderteken.php "$VERSIE" klaar
+
+      - name: Proefronde afronden
+        if: inputs.proef
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "v$VERSIE" --yes
+          echo "De proefronde is gelukt: de sleutel klopt en het pakket is goed. Er is niets uitgebracht." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Uitbrengen
+        if: ${{ !inputs.proef }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "v$VERSIE" "klaar/blacknode-$VERSIE.zip" klaar/latest.json klaar/latest.json.sig
+          gh release delete-asset "v$VERSIE" pakket.zip --yes
+          gh release delete-asset "v$VERSIE" notities.md --yes
+          # Pas hier wordt het openbaar, met alle bestanden er al bij.
+          gh release edit "v$VERSIE" --draft=false --latest
+          echo "BlackNode $VERSIE staat online: https://github.com/$GH_REPO/releases/tag/v$VERSIE" | tee -a "$GITHUB_STEP_SUMMARY"

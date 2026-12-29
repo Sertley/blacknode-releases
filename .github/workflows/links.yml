@@ -1,0 +1,154 @@
+# Maakt de opzoeklijst voor "Links van concurrenten" in BlackNode (Vindbaarheid → Backlinks).
+#
+# Bron: de openbare kaart van Common Crawl (welk domein linkt naar welk domein). Die is te groot voor een gewone hosting.
+# Deze taak maakt er een lijst van per domein, verdeeld over kleine bestanden, en zet die bij de release "links".
+#
+#  kiezen      kijkt welke kwartalen er moeten zijn en welke nog ontbreken. Ontbreekt er niets, dan is de taak meteen klaar.
+#  maken       bouwt de lijst van één kwartaal en zet de bestanden klaar.
+#  overzetten  past index.json aan; vanaf dan gebruiken de sites de nieuwe lijst. Ruimt daarna oude lijsten op.
+#
+# De release "links" is altijd een voorlopige release (prerelease) en nooit "latest": daar halen sites hun updates vandaan.
+# Deze taak kan niet bij de release-sleutel en leest niets uit de privé-repository.
+name: Links van concurrenten
+
+on:
+  schedule:
+    - cron: '17 4 * * 1' # Elke maandag kijken; er is ongeveer één keer per maand iets nieuws.
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: links
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TAG: links
+  DELEN: '192' # Gelijk aan SHARDS in gereedschap/links.c.
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  kiezen:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # om de release "links" de eerste keer te maken
+    outputs:
+      lijsten: ${{ steps.kies.outputs.lijsten }}
+      maken: ${{ steps.kies.outputs.maken }}
+      bewaren: ${{ steps.kies.outputs.bewaren }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Staat de release "links" er?
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --prerelease --latest=false --target "$GITHUB_SHA" --title 'Opzoeklijst met links (geen versie van BlackNode)' \
+              --notes 'Gegevens voor "Links van concurrenten" in BlackNode, gemaakt uit de openbare kaart van [Common Crawl](https://commoncrawl.org/web-graphs). Hier valt niets te installeren.'
+          fi
+          [ "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" != "$TAG" ] || { echo '::error::De release "links" staat als nieuwste. Zet hem op prerelease, anders vinden sites geen updates.'; exit 1; }
+
+      - name: Welke kwartalen?
+        id: kies
+        run: |
+          set -o pipefail
+          php gereedschap/links-kiezen.php test
+          id=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .id)
+          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq '.[] | select(.state == "uploaded") | .name' | php gereedschap/links-kiezen.php "$DELEN" | tee -a "$GITHUB_OUTPUT"
+
+  maken:
+    needs: kiezen
+    if: needs.kiezen.outputs.maken != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: write # bestanden bij de release zetten
+    strategy:
+      max-parallel: 1 # Common Crawl vraagt om niet te veel tegelijk op te halen.
+      matrix:
+        lijst: ${{ fromJSON(needs.kiezen.outputs.maken) }}
+    env:
+      LIJST: ${{ matrix.lijst }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Bouwen en testen
+        run: |
+          gcc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/links" gereedschap/links.c -lz -lm
+          bash gereedschap/test-links.sh "$RUNNER_TEMP/links"
+
+      - name: Ruimte maken
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h "$RUNNER_TEMP"
+
+      - name: Kaart ophalen
+        run: |
+          cd "$RUNNER_TEMP"
+          for deel in vertices ranks edges; do
+            curl --fail --silent --show-error --retry 10 --retry-all-errors --retry-delay 30 --user-agent 'BlackNode-linklijst' \
+              --output "$deel.gz" "https://data.commoncrawl.org/projects/hyperlinkgraph/cc-main-$LIJST/domain/cc-main-$LIJST-domain-$deel.txt.gz"
+          done
+          ls -l ./*.gz
+
+      - name: Lijst maken
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir uit klaar
+          ./links vertices.gz ranks.gz edges.gz uit
+          rm vertices.gz ranks.gz edges.gz
+          for bestand in uit/*.gz; do mv "$bestand" "klaar/$LIJST-$(basename "$bestand")"; done
+          [ "$(ls klaar | wc -l)" = "$DELEN" ] || { echo '::error::Het aantal bestanden klopt niet.'; exit 1; }
+          du -sh klaar
+
+      - name: Bestanden klaarzetten
+        run: |
+          cd "$RUNNER_TEMP/klaar"
+          # In groepjes: GitHub staat ongeveer 80 bestanden per minuut toe.
+          ls | xargs -n 32 | while read -r groep; do
+            for poging in 1 2 3 4; do
+              # shellcheck disable=SC2086
+              gh release upload "$TAG" $groep --clobber < /dev/null && break
+              [ "$poging" -lt 4 ] || exit 1
+              sleep $((poging * 60))
+            done
+            sleep 30
+          done
+
+  overzetten:
+    needs: [kiezen, maken]
+    # Ook als er niets te maken viel: misschien ging het de vorige keer hierna pas mis.
+    if: ${{ !cancelled() && needs.kiezen.result == 'success' && (needs.maken.result == 'success' || needs.maken.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # index.json vervangen en oude bestanden weghalen
+    env:
+      LIJSTEN: ${{ needs.kiezen.outputs.lijsten }}
+      BEWAREN: ${{ needs.kiezen.outputs.bewaren }}
+    steps:
+      - name: Nieuwe lijst in gebruik nemen
+        run: |
+          jq -n --argjson delen "$DELEN" --argjson lijsten "$LIJSTEN" '{delen: $delen, lijsten: $lijsten}' | tee index.json
+          mkdir nu
+          gh release download "$TAG" --pattern index.json --dir nu || echo 'Nog geen index.json.'
+          cmp -s index.json nu/index.json || gh release upload "$TAG" index.json --clobber
+
+      - name: Oude lijsten opruimen
+        run: |
+          id=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .id)
+          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq '.[].name' > namen.txt
+          jq -Rr --argjson bewaren "$BEWAREN" 'select(test("-[0-9]{3}\\.gz$")) | select(.[:-7] as $lijst | $bewaren | index($lijst) | not)' namen.txt | while read -r naam; do
+            gh release delete-asset "$TAG" "$naam" --yes < /dev/null
+            sleep 1
+          done
